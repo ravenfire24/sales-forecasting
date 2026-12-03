@@ -1,12 +1,22 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 type Row = { date: string; sales: number; profit: number; quantity: number }
 type Forecast = { date: string; value: number }
 type CsvData = { headers: string[]; records: string[][]; fileName: string }
 type ColumnMapping = { date: number; sales: number; profit: number; quantity: number; orderId: number }
 type ForecastModel = 'weekday-seasonal' | 'rolling-average'
+type ForecastSnapshot = {
+  id: string
+  savedAt: string
+  fileName: string
+  dateColumn: string
+  salesColumn: string
+  horizon: number
+  model: ForecastModel
+  forecast: Forecast[]
+}
 type ModelEvaluation = {
   model: ForecastModel
   validationDays: number
@@ -16,6 +26,65 @@ type ModelEvaluation = {
 }
 
 const OPTIONAL_COLUMN = -1
+const SNAPSHOT_STORAGE_KEY = 'salescast:forecast-snapshots:v1'
+
+function isForecast(value: unknown): value is Forecast {
+  if (typeof value !== 'object' || value === null) return false
+  const point = value as Record<string, unknown>
+  return typeof point.date === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(point.date) &&
+    typeof point.value === 'number' &&
+    Number.isFinite(point.value)
+}
+
+function isForecastSnapshot(value: unknown): value is ForecastSnapshot {
+  if (typeof value !== 'object' || value === null) return false
+  const snapshot = value as Record<string, unknown>
+  return typeof snapshot.id === 'string' &&
+    typeof snapshot.savedAt === 'string' &&
+    typeof snapshot.fileName === 'string' &&
+    typeof snapshot.dateColumn === 'string' &&
+    typeof snapshot.salesColumn === 'string' &&
+    typeof snapshot.horizon === 'number' &&
+    Number.isInteger(snapshot.horizon) &&
+    snapshot.horizon > 0 &&
+    (snapshot.model === 'weekday-seasonal' || snapshot.model === 'rolling-average') &&
+    Array.isArray(snapshot.forecast) &&
+    snapshot.forecast.every(isForecast)
+}
+
+function compareSnapshot(
+  snapshot: ForecastSnapshot,
+  fileName: string,
+  dateColumn: string,
+  salesColumn: string,
+  rows: Row[],
+) {
+  if (
+    snapshot.fileName.toLowerCase() !== fileName.toLowerCase() ||
+    snapshot.dateColumn !== dateColumn ||
+    snapshot.salesColumn !== salesColumn
+  ) {
+    return { status: 'different-data' as const }
+  }
+
+  const actualByDate = new Map(rows.map(row => [row.date, row.sales]))
+  const matches = snapshot.forecast.flatMap(point => {
+    const actual = actualByDate.get(point.date)
+    return actual === undefined ? [] : [{ predicted: point.value, actual }]
+  })
+  if (!matches.length) return { status: 'waiting' as const }
+
+  const actualTotal = matches.reduce((sum, point) => sum + Math.abs(point.actual), 0)
+  const absoluteError = matches.reduce((sum, point) => sum + Math.abs(point.predicted - point.actual), 0)
+  return {
+    status: 'matched' as const,
+    matchedDays: matches.length,
+    forecastDays: snapshot.forecast.length,
+    absoluteError,
+    wape: actualTotal ? absoluteError / actualTotal * 100 : null,
+  }
+}
 
 function addDays(date: string, days: number) {
   const result = new Date(`${date}T00:00:00Z`)
@@ -307,7 +376,30 @@ export default function Home() {
   })
   const [horizon, setHorizon] = useState(30)
   const [error, setError] = useState('')
+  const [snapshots, setSnapshots] = useState<ForecastSnapshot[]>([])
+  const [snapshotError, setSnapshotError] = useState('')
+  const [snapshotMessage, setSnapshotMessage] = useState('')
+  const [snapshotsLoaded, setSnapshotsLoaded] = useState(false)
+  const [snapshotStorageReady, setSnapshotStorageReady] = useState(true)
   const today = todayLocal()
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(SNAPSHOT_STORAGE_KEY)
+      if (saved) {
+        const parsed: unknown = JSON.parse(saved)
+        if (!Array.isArray(parsed) || !parsed.every(isForecastSnapshot)) {
+          throw new Error('Saved forecast history is invalid. Clear it to start a new history.')
+        }
+        setSnapshots(parsed)
+      }
+    } catch (cause) {
+      setSnapshotError(cause instanceof Error ? cause.message : 'Could not load saved forecast history.')
+      setSnapshotStorageReady(false)
+    } finally {
+      setSnapshotsLoaded(true)
+    }
+  }, [])
 
   const result = useMemo(() => {
     if (!csv) return { rows: [] as Row[], totalOrders: 0, futureRowsExcluded: 0, error: '' }
@@ -370,6 +462,42 @@ export default function Home() {
     setMapping(current => ({ ...current, [field]: value }))
   }
 
+  function saveForecast() {
+    if (!csv || !forecast.length || !snapshotStorageReady) return
+    try {
+      const snapshot: ForecastSnapshot = {
+        id: crypto.randomUUID(),
+        savedAt: new Date().toISOString(),
+        fileName: csv.fileName,
+        dateColumn: csv.headers[mapping.date],
+        salesColumn: csv.headers[mapping.sales],
+        horizon,
+        model: evaluation.model,
+        forecast,
+      }
+      const next = [snapshot, ...snapshots]
+      window.localStorage.setItem(SNAPSHOT_STORAGE_KEY, JSON.stringify(next))
+      setSnapshots(next)
+      setSnapshotError('')
+      setSnapshotMessage('Forecast saved in this browser only.')
+    } catch (cause) {
+      setSnapshotError(cause instanceof Error ? cause.message : 'Could not save this forecast in the browser.')
+    }
+  }
+
+  function clearSavedForecasts() {
+    if (!window.confirm('Delete all saved forecast snapshots from this browser?')) return
+    try {
+      window.localStorage.removeItem(SNAPSHOT_STORAGE_KEY)
+      setSnapshots([])
+      setSnapshotError('')
+      setSnapshotMessage('Saved forecasts cleared from this browser.')
+      setSnapshotStorageReady(true)
+    } catch (cause) {
+      setSnapshotError(cause instanceof Error ? cause.message : 'Could not clear saved forecast history.')
+    }
+  }
+
   return <main>
     <nav className="nav"><div className="brand"><span className="logo">S</span> SalesCast</div></nav>
 
@@ -391,12 +519,14 @@ export default function Home() {
     </section>
 
     {error && <div className="error">{error}</div>}
+    {snapshotError && <div className="error">{snapshotError}</div>}
 
     {!csv ? <section className="empty card">
       <div className="emptyIcon">↑</div>
       <h2>Upload your sales data to get started</h2>
       <p>Choose an order-level or daily-summary CSV. You can map the columns after uploading.</p>
       <div className="format">Required columns: a date and sales/revenue amount<br />Optional columns: profit, order ID, and quantity<br />Quoted text and commas inside CSV values are supported</div>
+      <div className="infoNotice">The linked Kaggle Superstore file is educational sample data, not verified business sales. Use it to demonstrate the dashboard; use completed, real sales records to assess your business.</div>
     </section> : <>
       <section className="card mapping">
         <div className="cardHead">
@@ -411,7 +541,7 @@ export default function Home() {
           {columnSelect('Quantity', mapping.quantity, csv.headers, value => updateMapping('quantity', value))}
           {columnSelect('Order ID', mapping.orderId, csv.headers, value => updateMapping('orderId', value))}
         </div>
-        <small className="mappingNote">Dates without records are left out, not assumed to be zero. Future-dated rows are excluded. Order counts use unique Order IDs.</small>
+        <small className="mappingNote">Dates without records are left out, not assumed to be zero. Future-dated rows are excluded. Order counts use unique Order IDs. The linked Kaggle Superstore file is educational sample data, not verified business sales.</small>
       </section>
 
       {result.futureRowsExcluded > 0 && <div className="notice">
@@ -422,8 +552,12 @@ export default function Home() {
       {rows.length > 0 && <>
         <section className="controls">
           <div><span>Forecast horizon</span><div className="seg">{[7, 30, 60, 90].map(days => <button key={days} className={horizon === days ? 'active' : ''} onClick={() => setHorizon(days)}>{days} days</button>)}</div></div>
-          <div className="source">Daily totals · {rows.length.toLocaleString()} observed sales days · latest {rows[rows.length - 1].date}</div>
+          <div className="forecastActions">
+            <button type="button" className="secondaryButton" onClick={saveForecast} disabled={!snapshotsLoaded || !snapshotStorageReady}>Save forecast</button>
+            <div className="source">Daily totals · {rows.length.toLocaleString()} observed sales days · latest {rows[rows.length - 1].date}</div>
+          </div>
         </section>
+        {snapshotMessage && <div className="successMessage">{snapshotMessage}</div>}
 
         <section className="grid">
           <div className="card metric"><span>Total Sales</span><strong>{fmt(total)}</strong><small>Sum of selected sales column</small></div>
@@ -461,7 +595,37 @@ export default function Home() {
             </> : <p>We need three past periods of this length and enough recorded sales days to test the forecast. Until then, treat the estimate as untested.</p>}
           </div>
         </section>
+
       </>}
     </>}
+
+    {(snapshots.length > 0 || snapshotError) && <section className="card snapshotCard">
+      <div className="cardHead">
+        <div><span className="label">SAVED IN THIS BROWSER</span><h2>Compare forecasts with actual sales</h2></div>
+        <button type="button" className="textButton" onClick={clearSavedForecasts}>Clear history</button>
+      </div>
+      <p className="snapshotHelp">Snapshots stay on this device. To compare one, upload the updated CSV using the same file name and the same date and sales columns. Only dates with actual records are compared.</p>
+      {snapshots.map(snapshot => {
+        const comparison = csv && rows.length && mapping.date >= 0 && mapping.sales >= 0
+          ? compareSnapshot(snapshot, csv.fileName, csv.headers[mapping.date], csv.headers[mapping.sales], rows)
+          : null
+        return <article className="snapshotRow" key={snapshot.id}>
+          <div>
+            <strong>{snapshot.fileName} · {snapshot.horizon}-day forecast</strong>
+            <small>Saved {new Date(snapshot.savedAt).toLocaleString()} · {modelLabel(snapshot.model)}</small>
+          </div>
+          {!csv && <p>Upload the updated sales CSV to check these forecast dates.</p>}
+          {csv && !comparison && <p>The current file has no valid actual sales rows to compare yet.</p>}
+          {comparison?.status === 'different-data' && <p>For a valid comparison, upload {snapshot.fileName} with the same date and sales columns.</p>}
+          {comparison?.status === 'waiting' && <p>No actual sales records match these forecast dates yet.</p>}
+          {comparison?.status === 'matched' && <p>
+            Actuals available for {comparison.matchedDays} of {comparison.forecastDays} forecast dates.
+            {comparison.wape === null
+              ? ` Absolute difference: ${fmt(comparison.absoluteError)}; percentage error unavailable because actual sales sum to $0.`
+              : ` Error on matched dates: ${comparison.wape.toFixed(1)}% (${fmt(comparison.absoluteError)} total absolute difference).`}
+          </p>}
+        </article>
+      })}
+    </section>}
   </main>
 }
