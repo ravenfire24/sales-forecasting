@@ -10,7 +10,7 @@ type ForecastModel = 'weekday-seasonal' | 'rolling-average'
 type ModelEvaluation = {
   model: ForecastModel
   validationDays: number
-  validationWindows: number
+  selectionWindows: number
   weekdayWape: number | null
   rollingWape: number | null
 }
@@ -42,49 +42,56 @@ function predictRollingAverage(history: Row[]) {
   return recent.reduce((sum, row) => sum + row.sales, 0) / recent.length
 }
 
+function modelLabel(model: ForecastModel) {
+  return model === 'weekday-seasonal' ? 'Same weekday pattern' : 'Average of last 7 recorded days'
+}
+
 function evaluateModels(rows: Row[], horizon: number): ModelEvaluation {
-  let actualTotal = 0
-  let weekdayError = 0
-  let rollingError = 0
-  let validationDays = 0
-  let validationWindows = 0
+  const periods: { actualTotal: number; weekdayError: number; rollingError: number; days: number }[] = []
   const lastDate = rows[rows.length - 1]?.date
 
   if (!lastDate) {
-    return { model: 'weekday-seasonal', validationDays, validationWindows, weekdayWape: null, rollingWape: null }
+    return { model: 'weekday-seasonal', validationDays: 0, selectionWindows: 0, weekdayWape: null, rollingWape: null }
   }
 
   for (let window = 0; window < 3; window++) {
     const windowEnd = addDays(lastDate, -window * horizon)
     const cutoff = addDays(windowEnd, -horizon)
     const history = rows.filter(row => row.date <= cutoff)
-    if (history.length < 28) continue
-
     const actualRows = rows.filter(row => row.date > cutoff && row.date <= windowEnd)
-    if (!actualRows.length) continue
+    if (history.length < 28 || actualRows.length < Math.min(7, horizon)) {
+      return { model: 'weekday-seasonal', validationDays: 0, selectionWindows: 0, weekdayWape: null, rollingWape: null }
+    }
 
     const weekdayForecast = new Map(forecastSales(history, horizon, 'weekday-seasonal', cutoff).map(point => [point.date, point.value]))
     const rollingForecast = new Map(forecastSales(history, horizon, 'rolling-average', cutoff).map(point => [point.date, point.value]))
+    let actualTotal = 0
+    let weekdayError = 0
+    let rollingError = 0
     for (const actual of actualRows) {
       actualTotal += Math.abs(actual.sales)
       weekdayError += Math.abs(actual.sales - (weekdayForecast.get(actual.date) ?? 0))
       rollingError += Math.abs(actual.sales - (rollingForecast.get(actual.date) ?? 0))
-      validationDays++
     }
-    validationWindows++
+    periods.push({ actualTotal, weekdayError, rollingError, days: actualRows.length })
   }
 
-  if (validationWindows < 2 || validationDays < 7 || actualTotal === 0) {
-    return { model: 'weekday-seasonal', validationDays: 0, validationWindows: 0, weekdayWape: null, rollingWape: null }
+  const selectionPeriods = periods.slice(1)
+  const selectionActual = selectionPeriods.reduce((sum, period) => sum + period.actualTotal, 0)
+  if (!selectionActual || periods[0].actualTotal === 0) {
+    return { model: 'weekday-seasonal', validationDays: 0, selectionWindows: 0, weekdayWape: null, rollingWape: null }
   }
 
-  const weekdayWape = actualTotal ? weekdayError / actualTotal * 100 : null
-  const rollingWape = actualTotal ? rollingError / actualTotal * 100 : null
-  const model = weekdayWape !== null && rollingWape !== null && weekdayWape <= rollingWape
+  const selectionWeekdayError = selectionPeriods.reduce((sum, period) => sum + period.weekdayError, 0)
+  const selectionRollingError = selectionPeriods.reduce((sum, period) => sum + period.rollingError, 0)
+  const model = selectionWeekdayError <= selectionRollingError
     ? 'weekday-seasonal'
     : 'rolling-average'
+  const finalTest = periods[0]
+  const weekdayWape = finalTest.weekdayError / finalTest.actualTotal * 100
+  const rollingWape = finalTest.rollingError / finalTest.actualTotal * 100
 
-  return { model, validationDays, validationWindows, weekdayWape, rollingWape }
+  return { model, validationDays: finalTest.days, selectionWindows: selectionPeriods.length, weekdayWape, rollingWape }
 }
 
 function forecastSales(rows: Row[], horizon: number, model: ForecastModel, startDate = rows[rows.length - 1].date): Forecast[] {
@@ -424,8 +431,8 @@ export default function Home() {
           <div className="card metric"><span>Total Orders</span><strong>{hasOrders ? fmtNumber(totalOrders) : '—'}</strong><small>{hasOrders ? 'Unique order IDs' : 'Select an order ID column'}</small></div>
           <div className="card metric"><span>Quantity Sold</span><strong>{hasQuantity ? fmtNumber(quantitySold) : '—'}</strong><small>{hasQuantity ? 'Sum of selected quantity column' : 'Select a quantity column'}</small></div>
           <div className="card metric"><span>Avg. Sales per Observed Day</span><strong>{fmt(avg)}</strong><small>Does not count dates with no records</small></div>
-          <div className="card metric"><span>Forecast Revenue</span><strong>{fmt(forecastTotal)}</strong><small>Next {horizon} days · {evaluation.model === 'weekday-seasonal' ? 'weekday seasonal' : '7-observation average'}</small></div>
-          <div className="card metric"><span>End-Period Change</span><strong className={growth >= 0 ? 'positive' : 'negative'}>{growth >= 0 ? '+' : ''}{growth.toFixed(1)}%</strong><small>Final forecast day vs. observed-day average</small></div>
+          <div className="card metric"><span>Forecast Revenue (Estimate)</span><strong>{fmt(forecastTotal)}</strong><small>Estimated total for the next {horizon} days</small></div>
+          <div className="card metric"><span>Change by Final Forecast Day</span><strong className={growth >= 0 ? 'positive' : 'negative'}>{growth >= 0 ? '+' : ''}{growth.toFixed(1)}%</strong><small>Compared with average sales on recorded days</small></div>
         </section>
 
         <section className="card chartCard">
@@ -437,21 +444,21 @@ export default function Home() {
         <section className="lower">
           <div className="card tableCard"><div className="cardHead"><div><span className="label">NEXT PERIOD</span><h2>Forecast detail</h2></div></div><div className="table"><div className="tr th"><span>Date</span><span>Projected sales</span></div>{forecast.slice(0, 8).map(row => <div className="tr" key={row.date}><span>{row.date}</span><strong>{fmt(row.value)}</strong></div>)}</div></div>
           <div className="card validationCard">
-            <span className="label">HISTORICAL CHECK</span>
-            <h2>Forecast backtest</h2>
+            <span className="label">HOW RELIABLE IS THIS?</span>
+            <h2>Past forecast test</h2>
             {evaluation.validationDays ? <>
-              <p>Compared full {horizon}-day forecasts against actual sales across {evaluation.validationWindows} historical periods ({evaluation.validationDays} observed sales days).</p>
+              <p>We chose the method using {evaluation.selectionWindows} older periods, then tested it on a separate {horizon}-day period with {evaluation.validationDays} recorded sales days.</p>
               <div className="validationStats">
-                <div><small>Selected model</small><strong>{evaluation.model === 'weekday-seasonal' ? 'Weekday seasonal' : '7-observation average'}</strong></div>
-                <div><small>Selected model WAPE</small><strong>{selectedWape === null ? '—' : `${selectedWape.toFixed(1)}%`}</strong></div>
-                <div><small>Weekday seasonal WAPE</small><strong>{evaluation.weekdayWape === null ? '—' : `${evaluation.weekdayWape.toFixed(1)}%`}</strong></div>
-                <div><small>7-observation average WAPE</small><strong>{evaluation.rollingWape === null ? '—' : `${evaluation.rollingWape.toFixed(1)}%`}</strong></div>
+                <div><small>Method used</small><strong>{modelLabel(evaluation.model)}</strong></div>
+                <div><small>Error on the separate test</small><strong>{selectedWape === null ? '—' : `${selectedWape.toFixed(1)}%`}</strong></div>
+                <div><small>Same weekday pattern</small><strong>{evaluation.weekdayWape === null ? '—' : `${evaluation.weekdayWape.toFixed(1)}%`}</strong></div>
+                <div><small>Average of last 7 recorded days</small><strong>{evaluation.rollingWape === null ? '—' : `${evaluation.rollingWape.toFixed(1)}%`}</strong></div>
               </div>
               {selectedWape !== null && selectedWape >= 50 && <div className="validationWarning">
-                Historical forecast error is high. Treat this forecast as directional, not decision-grade.
+                This method missed actual sales by a lot in the past test. Use this forecast as a rough guide, not a basis for important decisions.
               </div>}
-              <small className="validationNote">Lower WAPE is better. Backtest results describe past performance and do not guarantee future accuracy.</small>
-            </> : <p>At least 35 observed sales days are needed to compare models on historical data. Forecasts are not yet validated.</p>}
+              <small className="validationNote">Error compares the total prediction miss with total actual sales. For example, 50% means about $50 of miss for every $100 in actual sales. Lower is better; past performance cannot guarantee future results.</small>
+            </> : <p>We need three past periods of this length and enough recorded sales days to test the forecast. Until then, treat the estimate as untested.</p>}
           </div>
         </section>
       </>}
