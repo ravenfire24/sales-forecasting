@@ -6,32 +6,109 @@ type Row = { date: string; sales: number; profit: number; quantity: number }
 type Forecast = { date: string; value: number }
 type CsvData = { headers: string[]; records: string[][]; fileName: string }
 type ColumnMapping = { date: number; sales: number; profit: number; quantity: number; orderId: number }
+type ForecastModel = 'weekday-seasonal' | 'rolling-average'
+type ModelEvaluation = {
+  model: ForecastModel
+  validationDays: number
+  validationWindows: number
+  weekdayWape: number | null
+  rollingWape: number | null
+}
 
 const OPTIONAL_COLUMN = -1
 
-function movingAverageForecast(rows: Row[], horizon: number, window = 7): Forecast[] {
-  const work = rows.map(row => row.sales)
+function addDays(date: string, days: number) {
+  const result = new Date(`${date}T00:00:00Z`)
+  result.setUTCDate(result.getUTCDate() + days)
+  return result.toISOString().slice(0, 10)
+}
+
+function weekday(date: string) {
+  return new Date(`${date}T00:00:00Z`).getUTCDay()
+}
+
+function predictWeekday(history: Row[], date: string) {
+  const cutoff = new Date(`${date}T00:00:00Z`).getTime() - 56 * 86400000
+  const matches = history.filter(row =>
+    new Date(`${row.date}T00:00:00Z`).getTime() >= cutoff &&
+    weekday(row.date) === weekday(date),
+  )
+  if (matches.length) return matches.reduce((sum, row) => sum + row.sales, 0) / matches.length
+  return predictRollingAverage(history)
+}
+
+function predictRollingAverage(history: Row[]) {
+  const recent = history.slice(-7)
+  return recent.reduce((sum, row) => sum + row.sales, 0) / recent.length
+}
+
+function evaluateModels(rows: Row[], horizon: number): ModelEvaluation {
+  let actualTotal = 0
+  let weekdayError = 0
+  let rollingError = 0
+  let validationDays = 0
+  let validationWindows = 0
+  const lastDate = rows[rows.length - 1]?.date
+
+  if (!lastDate) {
+    return { model: 'weekday-seasonal', validationDays, validationWindows, weekdayWape: null, rollingWape: null }
+  }
+
+  for (let window = 0; window < 3; window++) {
+    const windowEnd = addDays(lastDate, -window * horizon)
+    const cutoff = addDays(windowEnd, -horizon)
+    const history = rows.filter(row => row.date <= cutoff)
+    if (history.length < 28) continue
+
+    const actualRows = rows.filter(row => row.date > cutoff && row.date <= windowEnd)
+    if (!actualRows.length) continue
+
+    const weekdayForecast = new Map(forecastSales(history, horizon, 'weekday-seasonal', cutoff).map(point => [point.date, point.value]))
+    const rollingForecast = new Map(forecastSales(history, horizon, 'rolling-average', cutoff).map(point => [point.date, point.value]))
+    for (const actual of actualRows) {
+      actualTotal += Math.abs(actual.sales)
+      weekdayError += Math.abs(actual.sales - (weekdayForecast.get(actual.date) ?? 0))
+      rollingError += Math.abs(actual.sales - (rollingForecast.get(actual.date) ?? 0))
+      validationDays++
+    }
+    validationWindows++
+  }
+
+  if (validationWindows < 2 || validationDays < 7 || actualTotal === 0) {
+    return { model: 'weekday-seasonal', validationDays: 0, validationWindows: 0, weekdayWape: null, rollingWape: null }
+  }
+
+  const weekdayWape = actualTotal ? weekdayError / actualTotal * 100 : null
+  const rollingWape = actualTotal ? rollingError / actualTotal * 100 : null
+  const model = weekdayWape !== null && rollingWape !== null && weekdayWape <= rollingWape
+    ? 'weekday-seasonal'
+    : 'rolling-average'
+
+  return { model, validationDays, validationWindows, weekdayWape, rollingWape }
+}
+
+function forecastSales(rows: Row[], horizon: number, model: ForecastModel, startDate = rows[rows.length - 1].date): Forecast[] {
+  const history = [...rows]
   const result: Forecast[] = []
-  const lastDate = new Date(`${rows[rows.length - 1].date}T00:00:00Z`)
 
   for (let i = 1; i <= horizon; i++) {
-    const slice = work.slice(Math.max(0, work.length - window))
-    const average = slice.reduce((sum, value) => sum + value, 0) / slice.length
-    const recent = work.slice(Math.max(0, work.length - Math.min(14, work.length)))
-    const x = recent.map((_, index) => index)
-    const yBar = recent.reduce((sum, value) => sum + value, 0) / recent.length
-    const xBar = x.reduce((sum, value) => sum + value, 0) / x.length
-    const denominator = x.reduce((sum, value) => sum + (value - xBar) ** 2, 0) || 1
-    const slope = x.reduce((sum, value, index) => sum + (value - xBar) * (recent[index] - yBar), 0) / denominator
-    const next = Math.max(0, average * 0.75 + (yBar + slope * x.length) * 0.25)
-    work.push(next)
-
-    const date = new Date(lastDate)
-    date.setUTCDate(date.getUTCDate() + i)
-    result.push({ date: date.toISOString().slice(0, 10), value: Math.round(next) })
+    const date = addDays(startDate, i)
+    const prediction = model === 'weekday-seasonal'
+      ? predictWeekday(history, date)
+      : predictRollingAverage(history)
+    const value = Math.max(0, Math.round(prediction))
+    result.push({ date, value })
+    history.push({ date, sales: value, profit: 0, quantity: 0 })
   }
 
   return result
+}
+
+function todayLocal() {
+  const today = new Date()
+  const month = String(today.getMonth() + 1).padStart(2, '0')
+  const day = String(today.getDate()).padStart(2, '0')
+  return `${today.getFullYear()}-${month}-${day}`
 }
 
 function parseCSV(text: string): string[][] {
@@ -128,19 +205,29 @@ function parseNumber(value: string): number | null {
   return isNegative ? -Math.abs(number) : number
 }
 
-function aggregateByDate(csv: CsvData, mapping: ColumnMapping): { rows: Row[]; totalOrders: number } {
+function aggregateByDate(csv: CsvData, mapping: ColumnMapping, today: string): {
+  rows: Row[]
+  totalOrders: number
+  futureRowsExcluded: number
+} {
   if (mapping.date === OPTIONAL_COLUMN || mapping.sales === OPTIONAL_COLUMN) {
     throw new Error('Select both a date column and a sales column to build the dashboard.')
   }
 
   const daily = new Map<string, { sales: number; profit: number; quantity: number }>()
   const orderIds = new Set<string>()
+  let futureRowsExcluded = 0
 
   csv.records.forEach((record, index) => {
     const line = index + 2
     const date = parseDate(record[mapping.date])
-    const sales = parseNumber(record[mapping.sales])
     if (!date) throw new Error(`Could not read a valid date on CSV row ${line}.`)
+    if (date > today) {
+      futureRowsExcluded++
+      return
+    }
+
+    const sales = parseNumber(record[mapping.sales])
     if (sales === null) throw new Error(`Could not read a valid sales value on CSV row ${line}.`)
 
     const profitValue = mapping.profit === OPTIONAL_COLUMN ? '' : record[mapping.profit].trim()
@@ -161,29 +248,16 @@ function aggregateByDate(csv: CsvData, mapping: ColumnMapping): { rows: Row[]; t
     daily.set(date, current)
   })
 
-  if (!daily.size) throw new Error('No valid sales records were found in the CSV.')
-
-  const dates = [...daily.keys()].sort()
-  const firstDay = new Date(`${dates[0]}T00:00:00Z`)
-  const lastDay = new Date(`${dates[dates.length - 1]}T00:00:00Z`)
-  const dayCount = Math.round((lastDay.getTime() - firstDay.getTime()) / 86400000) + 1
-  if (dayCount > 20000) throw new Error('The selected date range is over 20,000 days. Choose a smaller date range.')
-
-  const rows: Row[] = []
-  for (let offset = 0; offset < dayCount; offset++) {
-    const date = new Date(firstDay)
-    date.setUTCDate(date.getUTCDate() + offset)
-    const key = date.toISOString().slice(0, 10)
-    const values = daily.get(key)
-    rows.push({
-      date: key,
-      sales: values?.sales ?? 0,
-      profit: values?.profit ?? 0,
-      quantity: values?.quantity ?? 0,
-    })
+  const rows = [...daily.entries()]
+    .sort(([dateA], [dateB]) => dateA.localeCompare(dateB))
+    .map(([date, values]) => ({ date, ...values }))
+  if (!rows.length) {
+    throw new Error(futureRowsExcluded
+      ? 'All sales records are dated in the future. Check the date column or upload a corrected file.'
+      : 'No valid sales records were found in the CSV.')
   }
 
-  return { rows, totalOrders: orderIds.size }
+  return { rows, totalOrders: orderIds.size, futureRowsExcluded }
 }
 
 function fmt(n: number) {
@@ -226,17 +300,29 @@ export default function Home() {
   })
   const [horizon, setHorizon] = useState(30)
   const [error, setError] = useState('')
+  const today = todayLocal()
 
   const result = useMemo(() => {
-    if (!csv) return { rows: [] as Row[], totalOrders: 0, error: '' }
+    if (!csv) return { rows: [] as Row[], totalOrders: 0, futureRowsExcluded: 0, error: '' }
     try {
-      return { ...aggregateByDate(csv, mapping), error: '' }
+      return { ...aggregateByDate(csv, mapping, today), error: '' }
     } catch (cause) {
-      return { rows: [] as Row[], totalOrders: 0, error: cause instanceof Error ? cause.message : 'Could not process this CSV.' }
+      return {
+        rows: [] as Row[],
+        totalOrders: 0,
+        futureRowsExcluded: 0,
+        error: cause instanceof Error ? cause.message : 'Could not process this CSV.',
+      }
     }
-  }, [csv, mapping])
+  }, [csv, mapping, today])
   const rows = result.rows
-  const forecast = useMemo(() => rows.length ? movingAverageForecast(rows, horizon) : [], [rows, horizon])
+  const evaluation = useMemo(() => evaluateModels(rows, horizon), [rows, horizon])
+  const selectedWape = evaluation.model === 'weekday-seasonal' ? evaluation.weekdayWape : evaluation.rollingWape
+  const forecastStart = rows.length ? (rows[rows.length - 1].date > today ? rows[rows.length - 1].date : today) : today
+  const forecast = useMemo(
+    () => rows.length ? forecastSales(rows, horizon, evaluation.model, forecastStart) : [],
+    [rows, horizon, evaluation.model, forecastStart],
+  )
   const total = rows.reduce((sum, row) => sum + row.sales, 0)
   const avg = rows.length ? total / rows.length : 0
   const forecastTotal = forecast.reduce((sum, row) => sum + row.value, 0)
@@ -318,15 +404,18 @@ export default function Home() {
           {columnSelect('Quantity', mapping.quantity, csv.headers, value => updateMapping('quantity', value))}
           {columnSelect('Order ID', mapping.orderId, csv.headers, value => updateMapping('orderId', value))}
         </div>
-        <small className="mappingNote">Dates without records are treated as $0 sales. Order counts use unique Order IDs.</small>
+        <small className="mappingNote">Dates without records are left out, not assumed to be zero. Future-dated rows are excluded. Order counts use unique Order IDs.</small>
       </section>
 
+      {result.futureRowsExcluded > 0 && <div className="notice">
+        Excluded {result.futureRowsExcluded.toLocaleString()} future-dated {result.futureRowsExcluded === 1 ? 'row' : 'rows'} from analysis. Check the date range if those records should be included.
+      </div>}
       {result.error && <div className="error mappingError">{result.error}</div>}
 
       {rows.length > 0 && <>
         <section className="controls">
           <div><span>Forecast horizon</span><div className="seg">{[7, 30, 60, 90].map(days => <button key={days} className={horizon === days ? 'active' : ''} onClick={() => setHorizon(days)}>{days} days</button>)}</div></div>
-          <div className="source">Daily totals · {rows.length.toLocaleString()} calendar days</div>
+          <div className="source">Daily totals · {rows.length.toLocaleString()} observed sales days · latest {rows[rows.length - 1].date}</div>
         </section>
 
         <section className="grid">
@@ -334,9 +423,9 @@ export default function Home() {
           <div className="card metric"><span>Total Profit</span><strong>{hasProfit ? fmt(totalProfit) : '—'}</strong><small>{hasProfit ? 'Sum of selected profit column' : 'Select a profit column'}</small></div>
           <div className="card metric"><span>Total Orders</span><strong>{hasOrders ? fmtNumber(totalOrders) : '—'}</strong><small>{hasOrders ? 'Unique order IDs' : 'Select an order ID column'}</small></div>
           <div className="card metric"><span>Quantity Sold</span><strong>{hasQuantity ? fmtNumber(quantitySold) : '—'}</strong><small>{hasQuantity ? 'Sum of selected quantity column' : 'Select a quantity column'}</small></div>
-          <div className="card metric"><span>Average Daily Sales</span><strong>{fmt(avg)}</strong><small>Includes dates with no records</small></div>
-          <div className="card metric"><span>Forecast Revenue</span><strong>{fmt(forecastTotal)}</strong><small>Next {horizon} calendar days</small></div>
-          <div className="card metric"><span>End-Period Change</span><strong className={growth >= 0 ? 'positive' : 'negative'}>{growth >= 0 ? '+' : ''}{growth.toFixed(1)}%</strong><small>Final forecast day vs. daily average</small></div>
+          <div className="card metric"><span>Avg. Sales per Observed Day</span><strong>{fmt(avg)}</strong><small>Does not count dates with no records</small></div>
+          <div className="card metric"><span>Forecast Revenue</span><strong>{fmt(forecastTotal)}</strong><small>Next {horizon} days · {evaluation.model === 'weekday-seasonal' ? 'weekday seasonal' : '7-observation average'}</small></div>
+          <div className="card metric"><span>End-Period Change</span><strong className={growth >= 0 ? 'positive' : 'negative'}>{growth >= 0 ? '+' : ''}{growth.toFixed(1)}%</strong><small>Final forecast day vs. observed-day average</small></div>
         </section>
 
         <section className="card chartCard">
@@ -347,7 +436,23 @@ export default function Home() {
 
         <section className="lower">
           <div className="card tableCard"><div className="cardHead"><div><span className="label">NEXT PERIOD</span><h2>Forecast detail</h2></div></div><div className="table"><div className="tr th"><span>Date</span><span>Projected sales</span></div>{forecast.slice(0, 8).map(row => <div className="tr" key={row.date}><span>{row.date}</span><strong>{fmt(row.value)}</strong></div>)}</div></div>
-          <div className="card about"><span className="label">MODEL NOTES</span><h2>How the forecast works</h2><p>Order records are grouped into daily sales totals before forecasting. Missing calendar dates are treated as zero sales. The forecast blends a 7-day moving average with a short-term trend.</p><div className="steps"><span>01</span><div><b>Aggregate</b><small>Sum sales by calendar date</small></div><span>02</span><div><b>Estimate</b><small>7-day average + recent trend</small></div><span>03</span><div><b>Project</b><small>Forecast the selected horizon</small></div></div></div>
+          <div className="card validationCard">
+            <span className="label">HISTORICAL CHECK</span>
+            <h2>Forecast backtest</h2>
+            {evaluation.validationDays ? <>
+              <p>Compared full {horizon}-day forecasts against actual sales across {evaluation.validationWindows} historical periods ({evaluation.validationDays} observed sales days).</p>
+              <div className="validationStats">
+                <div><small>Selected model</small><strong>{evaluation.model === 'weekday-seasonal' ? 'Weekday seasonal' : '7-observation average'}</strong></div>
+                <div><small>Selected model WAPE</small><strong>{selectedWape === null ? '—' : `${selectedWape.toFixed(1)}%`}</strong></div>
+                <div><small>Weekday seasonal WAPE</small><strong>{evaluation.weekdayWape === null ? '—' : `${evaluation.weekdayWape.toFixed(1)}%`}</strong></div>
+                <div><small>7-observation average WAPE</small><strong>{evaluation.rollingWape === null ? '—' : `${evaluation.rollingWape.toFixed(1)}%`}</strong></div>
+              </div>
+              {selectedWape !== null && selectedWape >= 50 && <div className="validationWarning">
+                Historical forecast error is high. Treat this forecast as directional, not decision-grade.
+              </div>}
+              <small className="validationNote">Lower WAPE is better. Backtest results describe past performance and do not guarantee future accuracy.</small>
+            </> : <p>At least 35 observed sales days are needed to compare models on historical data. Forecasts are not yet validated.</p>}
+          </div>
         </section>
       </>}
     </>}

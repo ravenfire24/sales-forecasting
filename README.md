@@ -11,6 +11,8 @@ Live App:  https://sales-forecasting-two.vercel.app/
 
 -  Upload your own CSV file
 -  Map CSV columns and aggregate order-level data into daily totals
+-  Exclude future-dated records and avoid assuming missing dates have zero sales
+-  Compare weekday-seasonal and rolling-average forecasts against historical holdouts
 -  View total sales, profit, unique orders, quantity sold, and other key metrics
 -  Explore historical sales trends
 -  Forecast future sales
