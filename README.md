@@ -10,7 +10,8 @@ Live App:  https://sales-forecasting-two.vercel.app/
 ##  Features
 
 -  Upload your own CSV file
--  View total sales and key metrics
+-  Map CSV columns and aggregate order-level data into daily totals
+-  View total sales, profit, unique orders, quantity sold, and other key metrics
 -  Explore historical sales trends
 -  Forecast future sales
 -  Choose a forecast period
